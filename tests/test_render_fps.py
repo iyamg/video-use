@@ -64,6 +64,12 @@ class ProbeSourceFpsTests(unittest.TestCase):
         with patch.object(render.subprocess, "run", return_value=result):
             self.assertEqual(render.probe_source_fps(Path("source.mp4")), "30000/1001")
 
+    def test_snaps_a_dropped_frame_to_the_nominal_rate(self):
+        # a 99 s iPhone clip that dropped one frame: 2975 frames, average 297500/9917
+        result = self._probe_result("297500/9917", "30/1")
+        with patch.object(render.subprocess, "run", return_value=result):
+            self.assertEqual(render.probe_source_fps(Path("source.mp4")), "30/1")
+
     def test_falls_back_to_nominal_rate(self):
         result = self._probe_result("0/0", "60/1")
         with patch.object(render.subprocess, "run", return_value=result):

@@ -230,6 +230,18 @@ def probe_source_fps(video: Path) -> str | None:
         streams = json.loads(out.stdout).get("streams") or []
         if not streams:
             return None
+        # A phone clip that dropped one frame averages 29.998 fps (297500/9917): every
+        # cut then lands off the real 1/30 s grid and the picture drifts.
+        # When the average is within 0.05 % of the nominal rate, use the nominal one.
+        # NTSC (30000/1001 against a nominal 30) is 0.1 % off and keeps its average.
+        avg, nominal = streams[0].get("avg_frame_rate"), streams[0].get("r_frame_rate")
+        try:
+            if avg and nominal and "0/0" not in (avg, nominal):
+                a, r = Fraction(parse_fps(avg)), Fraction(parse_fps(nominal))
+                if abs(a - r) / r < Fraction(1, 2000):
+                    return parse_fps(nominal)
+        except argparse.ArgumentTypeError:
+            pass
         for field in ("avg_frame_rate", "r_frame_rate"):
             value = streams[0].get(field)
             if value and value != "0/0":
@@ -298,11 +310,22 @@ def extract_segment(
     # own rate; fall back to 24 only if it can't be probed.
     out_rate = rate if rate is not None else (probe_source_fps(source) or "24")
 
+    # Exact length: millisecond rounding of -ss/-t put cut edges a hair off
+    # the frame grid, so a piece came out one frame long or short and the picture
+    # drifted against the sound over many cuts. Read half a frame more, cut the video
+    # to N frames and the audio to exactly N frames' time.
+    n_frames = max(1, round(duration * Fraction(out_rate)))
+    exact = float(n_frames / Fraction(out_rate))
+    af = f"atrim=duration={exact:.6f}," + af
+    # Cap in the filter, not with -frames:v: that option ends the whole output when the
+    # video is done and clips the audio's last few milliseconds.
+    vf = f"{vf},fps={out_rate},trim=end_frame={n_frames}"
+
     cmd = [
         "ffmpeg", "-y",
-        "-ss", f"{seg_start:.3f}",
+        "-ss", f"{seg_start:.6f}",
         "-i", str(source),
-        "-t", f"{duration:.3f}",
+        "-t", f"{exact + 0.5 / float(Fraction(out_rate)):.6f}",
         "-vf", vf,
         "-af", af,
         "-c:v", "libx264", "-preset", preset, "-crf", crf,
@@ -359,9 +382,15 @@ def extract_all_segments(
     for i, r in enumerate(ranges):
         src_name = r["source"]
         src_path = resolve_path(sources[src_name], edit_dir)
-        start = float(r["start"])
+        # Start on a frame boundary too: a start between two source frames makes the
+        # -r resampler pad one frame at the head, and the video drifts a frame per cut.
+        start = float(round(float(r["start"]) * Fraction(out_rate)) / Fraction(out_rate))
         end = float(r["end"])
-        duration = end - start
+        # Snap to whole frames: the video stream always holds whole frames, so an
+        # unsnapped -t leaves the audio up to a frame shorter than the video and
+        # the difference adds up cut after cut.
+        frames = max(1, round((end - start) * Fraction(out_rate)))
+        duration = float(frames / Fraction(out_rate))
         out_path = clips_dir / f"seg_{i:02d}_{src_name}.mp4"
 
         if is_auto:
@@ -383,22 +412,50 @@ def extract_all_segments(
 
 
 def concat_segments(segment_paths: list[Path], out_path: Path, edit_dir: Path) -> None:
-    """Lossless concat via the concat demuxer. No re-encode."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    concat_list = edit_dir / "_concat.txt"
-    concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in segment_paths))
+    """Video: lossless concat via the concat demuxer. Audio: decoded per segment and
+    joined with the concat filter, then encoded once.
 
+    Copying AAC through the concat demuxer keeps each segment's encoder priming
+    (about 21 ms), so the audio drifts later at every cut. Decoding each
+    segment on its own trims the priming, so audio and video stay aligned.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # The demuxer also shifts the video by the first segment's audio priming when
+    # the segments carry audio, so it gets video-only copies (stream copy, cheap).
+    video_dir = edit_dir / "_concat_video"
+    video_dir.mkdir(exist_ok=True)
+    video_paths = []
+    for p in segment_paths:
+        vp = video_dir / p.name
+        subprocess.run(["ffmpeg", "-y", "-i", str(p), "-map", "0:v", "-c", "copy", str(vp)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        video_paths.append(vp)
+    concat_list = edit_dir / "_concat.txt"
+    concat_list.write_text("".join(f"file '{p.resolve()}'\n" for p in video_paths))
+
+    audio_inputs: list[str] = []
+    for p in segment_paths:
+        audio_inputs += ["-i", str(p)]
+    n = len(segment_paths)
+    graph = "".join(f"[{i + 1}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]"
     cmd = [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(concat_list),
-        "-c", "copy",
+        *audio_inputs,
+        "-filter_complex", graph,
+        "-map", "0:v", "-map", "[a]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart",
         str(out_path),
     ]
     print(f"concat → {out_path.name}")
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     concat_list.unlink(missing_ok=True)
+    for vp in video_paths:
+        vp.unlink(missing_ok=True)
+    video_dir.rmdir()
 
 
 # -------- Master SRT (Rule 5) ------------------------------------------------
